@@ -2143,6 +2143,14 @@ enum class ComputeKernel : uint16_t {
   // staging, for devices advertising {BF16, BF16, F32} 8x8x8 coopmat.
   // Appended before Count.
   GatherQmmTileAffineCoopmat8BF16,
+  // Pure n-fastest (RASTER_GM=1) twins of the SG8 K64 FullM / ShiftM
+  // prefill builds: consecutive flattened workgroups cover one row band
+  // before spilling, keeping the streamed A panel live-set at
+  // TILE_M * matrix_k * 4 bytes instead of 4x. Bit-identical per-output
+  // ascending-k chain; only the workgroup->tile assignment changes.
+  // Appended before Count.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1,
   Count,
 };
 
