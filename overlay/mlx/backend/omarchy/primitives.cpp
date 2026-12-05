@@ -5370,6 +5370,21 @@ void dispatch_gather_qmm(
         fp4_mx_lanes_mode = 8;
       }
     }
+    // The MXFP4 Group4 site inherits the MXFP4 lanes default and steers
+    // independently via MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES.
+    int fp4_mx_g4_lanes_mode = fp4_mx_lanes_mode;
+    const char* fp4_mx_g4_lanes_str =
+        omarchy::env_str("MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES");
+    if (fp4_mx_g4_lanes_str != nullptr && fp4_mx_g4_lanes_str[0] != '\0') {
+      if (std::strcmp(fp4_mx_g4_lanes_str, "0") == 0 ||
+          std::strcmp(fp4_mx_g4_lanes_str, "32") == 0) {
+        fp4_mx_g4_lanes_mode = 32;
+      } else if (std::strcmp(fp4_mx_g4_lanes_str, "16") == 0) {
+        fp4_mx_g4_lanes_mode = 16;
+      } else if (std::strcmp(fp4_mx_g4_lanes_str, "8") == 0) {
+        fp4_mx_g4_lanes_mode = 8;
+      }
+    }
     const bool use_fp4_group4 = out.dtype() == bfloat16 && bits == 4 &&
         !fp4_lut_disabled && fp4_group4_enabled && aligned_fp4_scales &&
         index_count >= 16 && index_count <= 128 &&
@@ -5384,7 +5399,25 @@ void dispatch_gather_qmm(
     if (use_fp4_group4) {
       const bool use_nvfp4_group4_lanes = is_nvfp4_direct && fp4_shuffle_ok &&
           (fp4_g4_lanes_mode == 8 || fp4_g4_lanes_mode == 16);
-      if (use_nvfp4_group4_lanes) {
+      const bool use_mxfp4_group4_lanes = !is_nvfp4_direct && fp4_shuffle_ok &&
+          (fp4_mx_g4_lanes_mode == 8 || fp4_mx_g4_lanes_mode == 16);
+      if (use_mxfp4_group4_lanes) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            fp_caps,
+            true,
+            fp4_mx_g4_lanes_mode == 8 ? "GatherQmmMxfp4Group4L8S8BF16"
+                                    : "GatherQmmMxfp4Group4L16S8BF16",
+            "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]+max_wg>=256+shared_memory>=1536",
+            (fp_hw.subgroup_size == 32u ||
+             fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                (fp_hw.subgroup_operations &
+                 VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+                fp_hw.max_compute_work_group_invocations >= 256u &&
+                fp_hw.max_compute_work_group_size[0] >= 256u &&
+                fp_hw.max_compute_shared_memory_size >=
+                    kGatherQmmExpertGroup4SharedBytes);
+      } else if (use_nvfp4_group4_lanes) {
         omarchy::capsim::require_backed(
             encoder.device(),
             fp_caps,
@@ -5448,15 +5481,23 @@ void dispatch_gather_qmm(
           binding(out),
           binding(group_table),
           gs_d ? binding(*gs_d) : binding(rhs_d)};
-      const omarchy::ComputeKernel fp4_group4_kernel = use_nvfp4_group4_lanes
-          ? (fp4_g4_lanes_mode == 8
-                 ? omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8BF16
-                 : omarchy::ComputeKernel::GatherQmmNvfp4Group4L16S8BF16)
-          : (is_nvfp4_direct
-                 ? omarchy::ComputeKernel::GatherQmmNvfp4W2Group4BF16
-                 : omarchy::ComputeKernel::GatherQmmMxfp4W2Group4BF16);
+      const omarchy::ComputeKernel fp4_group4_kernel =
+          use_mxfp4_group4_lanes
+          ? (fp4_mx_g4_lanes_mode == 8
+                 ? omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8BF16
+                 : omarchy::ComputeKernel::GatherQmmMxfp4Group4L16S8BF16)
+          : use_nvfp4_group4_lanes
+              ? (fp4_g4_lanes_mode == 8
+                     ? omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8BF16
+                     : omarchy::ComputeKernel::GatherQmmNvfp4Group4L16S8BF16)
+              : (is_nvfp4_direct
+                     ? omarchy::ComputeKernel::GatherQmmNvfp4W2Group4BF16
+                     : omarchy::ComputeKernel::GatherQmmMxfp4W2Group4BF16);
       const uint64_t g4_cols =
-          (use_nvfp4_group4_lanes && fp4_g4_lanes_mode == 16) ? 16u : 32u;
+          ((use_nvfp4_group4_lanes && fp4_g4_lanes_mode == 16) ||
+           (use_mxfp4_group4_lanes && fp4_mx_g4_lanes_mode == 16))
+          ? 16u
+          : 32u;
       const uint64_t wg_per_batch =
           (static_cast<uint64_t>(n) + g4_cols - 1u) / g4_cols;
       const uint32_t total_wgs = checked_u32(
